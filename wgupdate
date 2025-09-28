@@ -1,0 +1,102 @@
+#!/usr/bin/perl
+#
+#	2025-09-28 - Sébastien KOECHLIN - Initial version
+#
+#	https://github.com/koocotte/wireguard-dyn
+#	Update peer IP of a running wireguard connection when DNS is updated
+#
+#	Call it in a crontab with one parameter for each dynamic peer
+#
+
+use strict;
+use warnings;
+use Socket;
+
+my $DEBUG=$ENV{'DEBUG'} || 0;	# Run with DEBUG=1 for debug
+
+# Read parameters if1:host1:port1:peerkey1 if2:host2:port2:peerkey2...
+my %peer;
+while( @ARGV ) {
+	my $p = shift();
+	if( $p =~ m/^(\S+?):(\S+?):(\d+):(\S+)$/ ) {
+		$peer{$1} = {} unless ( $peer{$1} ); # init interface param
+		$peer{$1}->{$4} = { 'HOST' => $2, 'PORT' => $3 };
+	} else {
+		die "Parse error \"$p\" must be if:host:port:peerkey";
+	}
+}
+
+if( $DEBUG ) {
+	print "=== start parameters ===\n";
+	foreach my $i (keys %peer) {
+		foreach my $p (keys %{$peer{$i}}) {
+			warn "interface $i peer $p endpoint ".$peer{$i}->{$p}->{'HOST'} . ':' . $peer{$i}->{$p}->{'PORT'} . "\n";
+		}
+	}
+	print "=== end parameters ===\n";
+}
+
+# Read current configuration
+open WG, "WG_COLOR_MODE=never /usr/bin/wg show |" or die "Can't run wg: $!";
+
+my $curif;	# Current interface
+my $curpeer; 	# Current peer
+my $curhost;	# Current host
+my $curport;	# Current port
+while( my $l = <WG> ) {
+
+	print "\t$.: $l" if($DEBUG);
+
+	# Get interface
+	if( $l =~ m/^interface:\s*(\S+)\s*$/ ) {
+		$curif = $1;
+		print "Reading peer $curif\n" if ($DEBUG);
+	}
+
+	# Get peer line
+	if( $l =~ m/^peer:\s*(\S+)\s*$/ ) {
+		$curpeer = $1;
+		print "Reading peer $curpeer\n" if ($DEBUG);
+	}
+
+	# Get endpoint
+	if( $l =~ m/^\s+endpoint:\s*(\S+?):(\d+)\s*$/ ) {
+		$curhost = $1;
+		$curport = $2;
+		print "Reading endpoint $curhost:$curport\n" if ($DEBUG);
+			
+		# Do we have param for this interface?
+		if( $peer{ $curif } )  {
+			# Do we have param for this peer?
+			if( $peer{ $curif }->{ $curpeer } ) {
+				# Does the port match ?
+				if( $peer{ $curif }->{ $curpeer }->{ 'PORT' } == $curport ) {
+					print "Checking IP address for ".$peer{ $curif }->{ $curpeer }->{ 'HOST' }."\n" if($DEBUG);
+					# Resolv hostname to find all the IPs
+					my @ips = gethostbyname( $peer{ $curif }->{ $curpeer }->{ 'HOST' } ) or die "Can't resolve ".$peer{ $curif }->{ $curpeer }->{ 'HOST' }.": $!\n";
+					@ips = map { inet_ntoa($_) } @ips[4 .. $#ips];
+					print "\t".$peer{ $curif }->{ $curpeer }->{ 'HOST' }." = ".join( " - ",@ips ) . "\n" if($DEBUG);
+					# Search if current IP have a match in the DNS list
+					if( grep {$_ eq $curhost} @ips ) {
+						print "Peer is OK\n" if($DEBUG);
+					} else {
+						print "Updating peer for $curif $curpeer port $curport from $curhost to " . $ips[0] . "\n";
+						#wg set wg0 peer 123..ABC endpoint 192.168.0.1:1313
+						my @cmd = ( "/usr/bin/wg", 'set', $curif, 'peer', $curpeer, 'endpoint', $ips[0].':'.$curport );
+						print "Running: ".join(' ',@cmd)."\n" if( $DEBUG );
+						system(@cmd) == 0 or die "Error $? running update: $!\n";
+					}
+					# Check done for this peer
+					delete $peer{ $curif }->{ $curpeer };
+				}
+			}
+		}
+	}
+}
+
+# Peer not found
+foreach my $i (keys %peer) {
+	foreach my $p (keys %{$peer{$i}}) {
+		warn "interface $i endpoint ".$peer{$i}->{$p}->{'HOST'} . ':' . $peer{$i}->{$p}->{'PORT'} . " peer \"$p\" not found on current system\n"
+	}
+}
